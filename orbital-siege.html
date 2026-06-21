@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orbital Siege</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; cursor: crosshair; }
+    #hud {
+      position: fixed; top: 0; left: 0; right: 0;
+      padding: 14px 22px;
+      display: none;
+      justify-content: space-between;
+      align-items: flex-start;
+      color: #ffb300;
+      font: 13px/1.7 'Courier New', monospace;
+      letter-spacing: 2px;
+      pointer-events: none;
+      user-select: none;
+      z-index: 10;
+      text-shadow: 0 0 8px #ffb300;
+    }
+    #restart-btn {
+      display: none;
+      position: fixed;
+      bottom: 22%; left: 50%;
+      transform: translateX(-50%);
+      background: transparent;
+      border: 2px solid #ffb300;
+      color: #ffb300;
+      font: 16px/1 'Courier New', monospace;
+      letter-spacing: 4px;
+      padding: 14px 36px;
+      cursor: pointer;
+      z-index: 20;
+      text-shadow: 0 0 8px #ffb300;
+      box-shadow: 0 0 16px #ffb30050;
+      transition: background 0.12s;
+    }
+    #restart-btn:hover, #restart-btn:focus { background: #ffb30018; outline: none; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud" role="status" aria-live="polite">
+  <div>
+    <div id="score-el">SCORE: 0</div>
+    <div id="lives-el">LIVES: ♦♦♦</div>
+  </div>
+  <div style="text-align:right">
+    <div id="wave-el">WAVE: 1</div>
+    <div id="hi-el">HI: 0</div>
+  </div>
+</div>
+<button id="restart-btn" aria-label="Restart game">[ RESTART ]</button>
+
+<script>
+'use strict';
+
+// ── Canvas ────────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+let W, H, CX, CY;
+function resize() {
+  W = canvas.width  = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  CX = W / 2; CY = H / 2;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Palette ───────────────────────────────────────────────────────────────────
+const AMBER = '#ffb300';
+const GREEN = '#39ff14';
+
+// ── State enum ────────────────────────────────────────────────────────────────
+const S = Object.freeze({ TITLE:0, WAVE_IN:1, PLAYING:2, GAME_OVER:3 });
+let state = S.TITLE;
+
+// ── Global vars ───────────────────────────────────────────────────────────────
+let score = 0, lives = 3, waveNum = 0;
+let highScore = +localStorage.getItem('orbitalHi') || 0;
+let invincTimer = 0, flashTimer = 0;
+let waveInTimer = 0;
+const WAVE_IN_DUR = 2400;
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+let mouseX = 0, mouseY = 0, mouseHeld = false, shootCD = 0;
+canvas.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; });
+canvas.addEventListener('mousedown', () => { mouseHeld = true; if (state === S.TITLE || state === S.GAME_OVER) kickOff(); });
+canvas.addEventListener('mouseup',   () => { mouseHeld = false; });
+window.addEventListener('keydown',   e  => { if (e.code === 'Space' && (state === S.TITLE || state === S.GAME_OVER)) kickOff(); });
+document.getElementById('restart-btn').addEventListener('click', kickOff);
+
+function kickOff() {
+  document.getElementById('restart-btn').style.display = 'none';
+  score = 0; lives = 3; waveNum = 0;
+  bullets.length = aliens.length = meteors.length = 0;
+  pPool.reset();
+  invincTimer = flashTimer = 0;
+  nextWave();
+}
+
+// ── Stars ─────────────────────────────────────────────────────────────────────
+function mkStars(n, size, alpha, speed) {
+  return Array.from({ length: n }, () => ({
+    x: (Math.random() - 0.5) * 2400,
+    y: (Math.random() - 0.5) * 2400,
+    size, alpha,
+    dx: (Math.random() - 0.5) * speed * 0.018,
+    dy: (Math.random() - 0.5) * speed * 0.010,
+  }));
+}
+const STARS = [
+  mkStars(90,  0.6, 0.40,  5),
+  mkStars(55,  1.2, 0.60, 12),
+  mkStars(25,  2.2, 0.85, 22),
+];
+function updateStars(dt) {
+  for (const layer of STARS) for (const s of layer) {
+    s.x += s.dx * dt; s.y += s.dy * dt;
+    if (s.x >  1200) s.x -= 2400; if (s.x < -1200) s.x += 2400;
+    if (s.y >  1200) s.y -= 2400; if (s.y < -1200) s.y += 2400;
+  }
+}
+function drawStars() {
+  ctx.save(); ctx.translate(CX, CY);
+  for (const layer of STARS) for (const s of layer) {
+    ctx.globalAlpha = s.alpha;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.size / 2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.restore();
+}
+
+// ── Particle pool ─────────────────────────────────────────────────────────────
+const pPool = (() => {
+  const pool = Array.from({ length: 500 }, () =>
+    ({ alive:false, x:0,y:0,vx:0,vy:0,life:0,maxLife:0,size:0,color:'' })
+  );
+  return {
+    spawn(x, y, color, count = 14) {
+      let n = 0;
+      for (const p of pool) {
+        if (p.alive) continue;
+        const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 200;
+        p.x=x; p.y=y; p.vx=Math.cos(a)*sp; p.vy=Math.sin(a)*sp;
+        p.life = p.maxLife = 0.35 + Math.random() * 0.55;
+        p.size = 1.5 + Math.random() * 3;
+        p.color = color; p.alive = true;
+        if (++n >= count) break;
+      }
+    },
+    update(dt) {
+      const s = dt / 1000;
+      for (const p of pool) {
+        if (!p.alive) continue;
+        p.vx *= 0.96; p.vy *= 0.96;
+        p.x += p.vx * s; p.y += p.vy * s;
+        p.life -= s; if (p.life <= 0) p.alive = false;
+      }
+    },
+    draw() {
+      ctx.save(); ctx.globalCompositeOperation = 'lighter';
+      for (const p of pool) {
+        if (!p.alive) continue;
+        ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+        ctx.fillStyle = p.color; ctx.shadowColor = p.color; ctx.shadowBlur = 8;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+      ctx.globalCompositeOperation = 'source-over'; ctx.restore();
+    },
+    reset() { for (const p of pool) p.alive = false; },
+  };
+})();
+
+// ── Player ────────────────────────────────────────────────────────────────────
+const SHIP = 20;
+let pAngle = -Math.PI / 2;
+
+function updatePlayer(dt) {
+  pAngle = Math.atan2(mouseY - CY, mouseX - CX);
+  if (invincTimer > 0) invincTimer -= dt;
+}
+
+function drawPlayer() {
+  if (invincTimer > 0 && Math.floor(invincTimer / 80) % 2 === 0) return;
+  ctx.save(); ctx.translate(CX, CY); ctx.rotate(pAngle);
+  // Hull
+  ctx.beginPath();
+  ctx.moveTo(SHIP, 0);
+  ctx.lineTo(-SHIP * 0.75, -SHIP * 0.55);
+  ctx.lineTo(-SHIP * 0.3,   0);
+  ctx.lineTo(-SHIP * 0.75,  SHIP * 0.55);
+  ctx.closePath();
+  ctx.strokeStyle = AMBER; ctx.lineWidth = 2;
+  ctx.shadowColor = AMBER; ctx.shadowBlur = 14;
+  ctx.stroke();
+  // Engine
+  ctx.beginPath();
+  ctx.moveTo(-SHIP * 0.3, -SHIP * 0.27);
+  ctx.lineTo(-SHIP * 0.75, 0);
+  ctx.lineTo(-SHIP * 0.3,  SHIP * 0.27);
+  ctx.strokeStyle = '#ff6a00'; ctx.shadowColor = '#ff6a00';
+  ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.restore();
+}
+
+// ── Bullets ───────────────────────────────────────────────────────────────────
+const BSPEED = 500, BCD = 175, BR = 3;
+const bullets = [];
+
+class Bullet {
+  constructor(a) {
+    this.x = CX + Math.cos(a) * SHIP;
+    this.y = CY + Math.sin(a) * SHIP;
+    this.vx = Math.cos(a) * BSPEED;
+    this.vy = Math.sin(a) * BSPEED;
+    this.alive = true;
+  }
+  update(dt) {
+    const s = dt / 1000;
+    this.x += this.vx * s; this.y += this.vy * s;
+    if (this.x < -40 || this.x > W+40 || this.y < -40 || this.y > H+40) this.alive = false;
+  }
+  draw() {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(this.x, this.y);
+    ctx.lineTo(this.x - (this.vx/BSPEED)*14, this.y - (this.vy/BSPEED)*14);
+    ctx.strokeStyle = AMBER; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    ctx.shadowColor = AMBER; ctx.shadowBlur = 14; ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ── Edge spawn ────────────────────────────────────────────────────────────────
+function edgeSpawn() {
+  const side = (Math.random() * 4) | 0;
+  if (side === 0) return { x: Math.random() * W,  y: -40 };
+  if (side === 1) return { x: W + 40,             y: Math.random() * H };
+  if (side === 2) return { x: Math.random() * W,  y: H + 40 };
+                  return { x: -40,                y: Math.random() * H };
+}
+
+// ── Alien ─────────────────────────────────────────────────────────────────────
+const AR = 17;
+const aliens = [];
+
+class Alien {
+  constructor(speed) {
+    const p = edgeSpawn();
+    this.x = p.x; this.y = p.y;
+    const dx = CX - this.x, dy = CY - this.y, d = Math.hypot(dx, dy);
+    this.bvx = (dx/d)*speed; this.bvy = (dy/d)*speed;
+    this.vx = this.bvx; this.vy = this.bvy;
+    this.spd = speed;
+    this.zigT = Math.random() * Math.PI * 2;
+    this.sides = 4 + ((Math.random() * 3) | 0);
+    this.rot = Math.random() * Math.PI * 2;
+    this.rspd = (Math.random() - 0.5) * 2;
+    this.r = AR; this.pts = 10; this.alive = true;
+  }
+  update(dt) {
+    const s = dt / 1000;
+    this.zigT += s;
+    const perp = Math.sin(this.zigT * 2.8) * 60;
+    const nx = -this.bvy / this.spd, ny = this.bvx / this.spd;
+    this.vx = this.bvx + nx * perp; this.vy = this.bvy + ny * perp;
+    this.x += this.vx * s; this.y += this.vy * s;
+    this.rot += this.rspd * s;
+    return Math.hypot(this.x - CX, this.y - CY) < 24;
+  }
+  draw() {
+    ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.rot);
+    ctx.beginPath();
+    for (let i = 0; i < this.sides; i++) {
+      const a = (i / this.sides) * Math.PI * 2;
+      const r = this.r * (0.75 + Math.sin(i * 1.7) * 0.25);
+      i === 0 ? ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r)
+              : ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r);
+    }
+    ctx.closePath();
+    ctx.fillStyle = GREEN; ctx.shadowColor = GREEN; ctx.shadowBlur = 16;
+    ctx.strokeStyle = '#ffffff25'; ctx.lineWidth = 1;
+    ctx.fill(); ctx.stroke(); ctx.restore();
+  }
+}
+
+// ── Meteor ────────────────────────────────────────────────────────────────────
+const MR = 22;
+const meteors = [];
+
+class Meteor {
+  constructor(speed) {
+    const p = edgeSpawn();
+    this.x = p.x; this.y = p.y;
+    const dx = CX - this.x, dy = CY - this.y, d = Math.hypot(dx, dy);
+    this.vx = (dx/d)*speed; this.vy = (dy/d)*speed;
+    this.rot = Math.random() * Math.PI * 2;
+    this.rspd = (Math.random() - 0.5) * 2.5;
+    this.verts = 8 + ((Math.random() * 4) | 0);
+    this.bumps = Array.from({ length: this.verts }, () => 0.65 + Math.random() * 0.7);
+    this.r = MR; this.pts = 5; this.alive = true;
+  }
+  update(dt) {
+    const s = dt / 1000;
+    this.x += this.vx * s; this.y += this.vy * s;
+    this.rot += this.rspd * s;
+    return Math.hypot(this.x - CX, this.y - CY) < 24;
+  }
+  draw() {
+    ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.rot);
+    ctx.beginPath();
+    for (let i = 0; i < this.verts; i++) {
+      const a = (i / this.verts) * Math.PI * 2;
+      const r = this.r * this.bumps[i];
+      i === 0 ? ctx.moveTo(Math.cos(a)*r, Math.sin(a)*r)
+              : ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r);
+    }
+    ctx.closePath();
+    ctx.fillStyle = '#c0c0c0'; ctx.shadowColor = '#888'; ctx.shadowBlur = 6;
+    ctx.strokeStyle = '#88888845'; ctx.lineWidth = 1.5;
+    ctx.fill(); ctx.stroke(); ctx.restore();
+  }
+}
+
+// ── Wave manager ──────────────────────────────────────────────────────────────
+const wm = {
+  cfg: null, spawnTimer: 0, spawned: 0,
+  build(n) {
+    return {
+      total:    8 + n * 3,
+      interval: Math.max(400, 1800 - n * 120),
+      aSpeed:   60  + n * 12,
+      mSpeed:   40  + n * 8,
+      aRatio:   Math.min(0.70, 0.30 + n * 0.04),
+    };
+  },
+  start(n) { this.cfg = this.build(n); this.spawnTimer = 0; this.spawned = 0; },
+  update(dt) {
+    if (!this.cfg || this.spawned >= this.cfg.total) return;
+    this.spawnTimer += dt;
+    while (this.spawnTimer >= this.cfg.interval && this.spawned < this.cfg.total) {
+      this.spawnTimer -= this.cfg.interval;
+      if (Math.random() < this.cfg.aRatio) aliens.push(new Alien(this.cfg.aSpeed));
+      else meteors.push(new Meteor(this.cfg.mSpeed));
+      this.spawned++;
+    }
+  },
+  done() { return this.cfg && this.spawned >= this.cfg.total && !aliens.length && !meteors.length; },
+};
+
+function nextWave() {
+  waveNum++;
+  aliens.length = meteors.length = bullets.length = 0;
+  wm.start(waveNum);
+  state = S.WAVE_IN;
+  waveInTimer = WAVE_IN_DUR;
+  hudRefresh();
+}
+
+// ── Collision ─────────────────────────────────────────────────────────────────
+function overlaps(ax, ay, ar, bx, by, br) {
+  const dx = ax-bx, dy = ay-by;
+  return dx*dx + dy*dy < (ar+br)*(ar+br);
+}
+
+function checkCollisions() {
+  for (const b of bullets) {
+    if (!b.alive) continue;
+    for (const a of aliens) {
+      if (!a.alive) continue;
+      if (overlaps(b.x, b.y, BR, a.x, a.y, a.r)) {
+        b.alive = a.alive = false;
+        pPool.spawn(a.x, a.y, GREEN, 16);
+        score += a.pts; sfx('ka'); break;
+      }
+    }
+    if (!b.alive) continue;
+    for (const m of meteors) {
+      if (!m.alive) continue;
+      if (overlaps(b.x, b.y, BR, m.x, m.y, m.r)) {
+        b.alive = m.alive = false;
+        pPool.spawn(m.x, m.y, '#c0c0c0', 12);
+        score += m.pts; sfx('km'); break;
+      }
+    }
+  }
+}
+
+// ── Hit center ────────────────────────────────────────────────────────────────
+function hitCenter(x, y, color) {
+  if (invincTimer > 0 || state !== S.PLAYING) return;
+  pPool.spawn(x, y, color, 8);
+  sfx('hit');
+  lives--;
+  if (lives <= 0) {
+    state = S.GAME_OVER;
+    if (score > highScore) { highScore = score; localStorage.setItem('orbitalHi', highScore); }
+    document.getElementById('restart-btn').style.display = 'block';
+    document.getElementById('restart-btn').focus();
+    hudRefresh(); return;
+  }
+  invincTimer = 1500; flashTimer = 280;
+}
+
+// ── Sound (Web Audio) ─────────────────────────────────────────────────────────
+let _ac = null;
+function getAC() { if (!_ac) try { _ac = new (window.AudioContext||window.webkitAudioContext)(); } catch(_){} return _ac; }
+function sfx(type) {
+  const a = getAC(); if (!a) return;
+  const o = a.createOscillator(), g = a.createGain();
+  o.connect(g); g.connect(a.destination);
+  const t = a.currentTime;
+  if (type === 'shoot') {
+    o.type='sawtooth'; o.frequency.setValueAtTime(380,t); o.frequency.exponentialRampToValueAtTime(90,t+0.10);
+    g.gain.setValueAtTime(0.06,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.10);
+    o.start(t); o.stop(t+0.10);
+  } else if (type === 'ka') {
+    o.type='square'; o.frequency.setValueAtTime(520,t); o.frequency.exponentialRampToValueAtTime(55,t+0.22);
+    g.gain.setValueAtTime(0.10,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.22);
+    o.start(t); o.stop(t+0.22);
+  } else if (type === 'km') {
+    o.type='triangle'; o.frequency.setValueAtTime(160,t); o.frequency.exponentialRampToValueAtTime(30,t+0.28);
+    g.gain.setValueAtTime(0.13,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.28);
+    o.start(t); o.stop(t+0.28);
+  } else if (type === 'hit') {
+    o.type='sawtooth'; o.frequency.setValueAtTime(90,t); o.frequency.exponentialRampToValueAtTime(25,t+0.45);
+    g.gain.setValueAtTime(0.26,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.45);
+    o.start(t); o.stop(t+0.45);
+  }
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function hudRefresh() {
+  const hide = state === S.TITLE || state === S.GAME_OVER;
+  document.getElementById('hud').style.display = hide ? 'none' : 'flex';
+  document.getElementById('score-el').textContent = `SCORE: ${score}`;
+  document.getElementById('lives-el').textContent = `LIVES: ${'♦'.repeat(Math.max(0,lives))}${'◇'.repeat(Math.max(0,3-lives))}`;
+  document.getElementById('wave-el').textContent  = `WAVE: ${waveNum}`;
+  document.getElementById('hi-el').textContent    = `HI: ${highScore}`;
+}
+
+// ── Text helpers ──────────────────────────────────────────────────────────────
+function txt(t, x, y, size, color, alpha) {
+  ctx.save();
+  if (alpha !== undefined) ctx.globalAlpha = alpha;
+  ctx.font = `bold ${size}px 'Courier New', monospace`;
+  ctx.fillStyle = color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = color; ctx.shadowBlur = 20;
+  ctx.fillText(t, x, y);
+  ctx.restore();
+}
+
+// ── Danger ring ───────────────────────────────────────────────────────────────
+function drawRing() {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(CX, CY, 28, 0, Math.PI * 2);
+  ctx.strokeStyle = '#ff000022'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.restore();
+}
+
+// ── Overlay draws ─────────────────────────────────────────────────────────────
+function drawTitle(ts) {
+  const fs = Math.min(62, W / 13);
+  txt('ORBITAL  SIEGE', CX, CY - 70, fs, AMBER);
+  const pulse = 0.4 + 0.6 * Math.sin(ts / 430);
+  txt('CLICK  OR  SPACE  TO  START', CX, CY + 30, Math.min(19, W / 42), '#fff', pulse);
+  txt(`HI: ${highScore}`, CX, CY + 80, 17, AMBER, 0.65);
+}
+
+function drawWaveIn() {
+  const progress = 1 - waveInTimer / WAVE_IN_DUR;
+  const alpha = Math.max(0, Math.sin(progress * Math.PI));
+  const fs = Math.min(70, W / 9);
+  txt(`WAVE  ${waveNum}`, CX, CY - 20, fs, AMBER, alpha);
+}
+
+function drawGameOver() {
+  txt('GAME  OVER', CX, CY - 85, Math.min(66, W / 11), '#ff4444');
+  txt(`SCORE: ${score}`, CX, CY, Math.min(28, W / 26), AMBER);
+  const isHi = score > 0 && score >= highScore;
+  txt(isHi ? 'NEW HIGH SCORE!' : `HI: ${highScore}`, CX, CY + 56, Math.min(21, W / 34), isHi ? GREEN : AMBER, isHi ? 1 : 0.6);
+}
+
+// ── Purge dead ────────────────────────────────────────────────────────────────
+function purge(arr) { let i = arr.length; while (i--) if (!arr[i].alive) arr.splice(i,1); }
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+let last = 0;
+
+function loop(ts) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(ts - last, 100);
+  last = ts;
+
+  updateStars(dt);
+
+  if (state === S.WAVE_IN) {
+    waveInTimer -= dt;
+    if (waveInTimer <= 0) state = S.PLAYING;
+
+  } else if (state === S.PLAYING) {
+    updatePlayer(dt);
+    if (flashTimer > 0) flashTimer -= dt;
+
+    // Shoot
+    if (mouseHeld) {
+      shootCD -= dt;
+      if (shootCD <= 0) { bullets.push(new Bullet(pAngle)); sfx('shoot'); shootCD = BCD; }
+    } else { shootCD = Math.max(0, shootCD - dt); }
+
+    for (const b of bullets) b.update(dt);
+    for (const a of aliens)  { if (a.update(dt)) { a.alive = false; hitCenter(a.x, a.y, GREEN); } }
+    for (const m of meteors) { if (m.update(dt)) { m.alive = false; hitCenter(m.x, m.y, '#c0c0c0'); } }
+
+    if (state === S.PLAYING) {
+      pPool.update(dt);
+      wm.update(dt);
+      checkCollisions();
+      purge(bullets); purge(aliens); purge(meteors);
+      hudRefresh();
+      if (wm.done()) nextWave();
+    }
+  }
+
+  // Render
+  ctx.fillStyle = '#04040b';
+  ctx.fillRect(0, 0, W, H);
+  drawStars();
+
+  if (state === S.TITLE) {
+    drawTitle(ts);
+  } else if (state === S.WAVE_IN) {
+    drawRing();
+    drawWaveIn();
+  } else if (state === S.PLAYING) {
+    if (flashTimer > 0) {
+      ctx.save();
+      ctx.globalAlpha = (flashTimer / 280) * 0.4;
+      ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+    drawRing();
+    for (const m of meteors) m.draw();
+    for (const a of aliens)  a.draw();
+    for (const b of bullets) b.draw();
+    drawPlayer();
+    pPool.draw();
+  } else if (state === S.GAME_OVER) {
+    drawGameOver();
+  }
+}
+
+// Boot
+requestAnimationFrame(t => { last = t; mouseX = CX; mouseY = CY - 1; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
